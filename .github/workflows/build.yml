@@ -1,0 +1,63 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: pip install -e ".[dev,build]"
+      - name: Unit tests
+        run: pytest -q
+      - name: Make a spoken test recording with Windows' own voice
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Speech
+          $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $s.SetOutputToWaveFile("$env:RUNNER_TEMP\speech.wav", $fmt)
+          $p = New-Object System.Speech.Synthesis.PromptBuilder
+          $p.AppendBreak([TimeSpan]::FromSeconds(1))
+          $p.AppendText("Remember to buy milk and eggs tomorrow morning.")
+          $p.AppendBreak([TimeSpan]::FromSeconds(2))
+          $p.AppendText("The second idea is about the next version of the project.")
+          $p.AppendBreak([TimeSpan]::FromSeconds(1))
+          $s.Speak($p)
+          $s.Dispose()
+      - name: End-to-end test (real VAD and Whisper)
+        env:
+          ECHONOTE_TEST_WAV: ${{ runner.temp }}\speech.wav
+          ECHONOTE_TEST_LANG: en
+          ECHONOTE_TEST_EXPECT: milk
+        run: pytest -q tests/test_e2e.py
+      - name: Build EchoNote.exe
+        run: pyinstaller --noconfirm echonote.spec
+      - name: Smoke-test the built exe
+        shell: powershell
+        run: |
+          $notes = "$env:RUNNER_TEMP\notes"
+          $p = Start-Process -FilePath dist\EchoNote\EchoNote.exe -ArgumentList "--wav","$env:RUNNER_TEMP\speech.wav","--model","tiny","--language","en","--notes-dir",$notes -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "EchoNote.exe exited with $($p.ExitCode)" }
+          Get-Content "$notes\*.md"
+          if (-not (Select-String -Path "$notes\*.md" -Pattern "milk" -Quiet)) { throw "expected text not found in notes" }
+      - name: Start the real app (window and tray) for 20 seconds
+        shell: powershell
+        run: |
+          $p = Start-Process -FilePath dist\EchoNote\EchoNote.exe -ArgumentList "--exit-after","20","--model","tiny","--notes-dir","$env:RUNNER_TEMP\notes" -Wait -PassThru
+          Get-Content "$env:APPDATA\EchoNote\echonote.log"
+          if ($p.ExitCode -ne 0) { throw "EchoNote.exe exited with $($p.ExitCode)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EchoNote-windows
+          path: dist/EchoNote
